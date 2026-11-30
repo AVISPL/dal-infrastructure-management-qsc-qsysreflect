@@ -20,8 +20,8 @@ public enum QSysReflectSystemMetric {
 	ALERTS_UNKNOWN("AlertsUnknown"),
 	DESIGN_NAME("DesignName"),
 	DESIGN_PLATFORM("DesignPlatform"),
-	UPTIME("Uptime"),
-	UPTIME_MIN("Uptime(min)"),
+	UPTIME("SystemUptime"),
+	UPTIME_MIN("SystemUptime(min)"),
 	CORE_NAME("CoreName"),
 	MODEL("Model");
 
