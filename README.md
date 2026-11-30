@@ -85,7 +85,7 @@ Aggregated Devices (Q-SYS Cores and peripheral devices) provide the following mo
 | Property Type | Description | Properties |
 |---|---|---|
 | Device metadata (Q-SYS Core) | Identification and operational details for Q-SYS Core devices | Firmware Version, Device Id, Device Model, Device Name, Device Status Message, Device Uptime, Device Type, Serial Number, Site Id, Site Name |
-| System-level properties (Q-SYS Core) | System-wide platform and runtime information | Core Name, Design Name, Design Platform, Model, System Code, System Id, SystemStatus, Uptime |
+| System-level properties (Q-SYS Core) | System-wide platform and runtime information | Core Name, Design Name, Design Platform, Model, System Code, System Id, SystemStatus, SystemUptime, SystemUptime(min) |
 | Alerts (Q-SYS Core only) | Active alert and health status categories. Only displayed if at least one alert is present on the system | Alerts Fault, Alerts Normal, Alerts Unknown, Alerts Warning |
 | Device metadata (non-Core devices) | Identity and status information for peripheral devices such as streaming I/O, AV Source, Camera, HDMI Display, Conferencing, Touch Screen, etc. | Device Id, Device Model, Device Name, Device Status Message, Device Type, Manufacturer, Location, Started At |
 
