@@ -82,6 +82,8 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 					updateAggregatorStatus();
 					if (devicePaused) {
 						System.out.println("Device is paused. Waiting for new monitoring cycle to continue.");
+						// the next cycle is measured from its own start, not across the pause
+						lastPassCompletedTimestamp = 0;
 						continue mainloop;
 					}
 					if (logger.isDebugEnabled()) {
@@ -93,8 +95,12 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 						if (!runCollectionPass()) {
 							break mainloop; // destroyed
 						}
-						// one pass: systems, cores, the items of every system and the filters, up to publishing the devices
-						lastMonitoringCycleDuration = Math.max(Math.round((System.currentTimeMillis() - currentTimestamp) / 1000.0), 1L);
+						// one cycle of this loop: from the previous data update to this one (the collection pass plus the waits
+						// before it), i.e. how often each device's data is refreshed. The first cycle is the pass itself.
+						long passCompleted = System.currentTimeMillis();
+						long cycleStart = lastPassCompletedTimestamp > 0 ? lastPassCompletedTimestamp : currentTimestamp;
+						lastMonitoringCycleDuration = Math.max(Math.round((passCompleted - cycleStart) / 1000.0), 1L);
+						lastPassCompletedTimestamp = passCompleted;
 					} else if (logger.isDebugEnabled()) {
 						logger.debug(String.format("Aggregated devices data and system information retrieval is in cool down. %s seconds left",
 								(validDeviceMetaDataRetrievalPeriodTimestamp - currentTimestamp) / 1000));
@@ -293,9 +299,15 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 	private long adapterInitializationTimestamp;
 
 	/**
-	 * The duration of last monitoring cycle (systems/cores/devices information collection)
+	 * The duration of the last monitoring cycle, in seconds: the time between the two latest data updates of the
+	 * loader (collection pass plus the waits before it), so how often each device's data is refreshed
 	 * */
 	private Long lastMonitoringCycleDuration;
+
+	/**
+	 * When the loader last finished a collection pass and published the devices; 0 before the first pass and after a pause
+	 */
+	private volatile long lastPassCompletedTimestamp;
 
 	/**
 	 * Map of device id and status message
@@ -473,6 +485,8 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 
 		aggregatedDevicesMap.clear();
 		publishedDevices = Collections.emptyMap();
+		lastPassCompletedTimestamp = 0;
+		lastMonitoringCycleDuration = null;
 		systemResponse.clear();
 		systemRetrievalError = null;
 		systemRetrievalLoginFailed = false;
