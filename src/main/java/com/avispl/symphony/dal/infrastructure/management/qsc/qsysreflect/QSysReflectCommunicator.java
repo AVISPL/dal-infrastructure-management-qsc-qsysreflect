@@ -88,61 +88,22 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 						logger.debug("Fetching Q-Sys core devices and system information list");
 					}
 					long currentTimestamp = System.currentTimeMillis();
-					retrieveInfo(currentTimestamp);
-					if (logger.isDebugEnabled()) {
-						logger.debug("Fetching other than Q-SYS Core device list");
-					}
-					if (!systemResponse.isEmpty() && validDeviceMetaDataRetrievalPeriodTimestamp <= currentTimestamp) {
+					if (validDeviceMetaDataRetrievalPeriodTimestamp <= currentTimestamp) {
 						validDeviceMetaDataRetrievalPeriodTimestamp = currentTimestamp + deviceMetaDataRetrievalTimeout;
-						filterBySystemName();
-						List<SystemResponse> systemResponseFilter = systemResponseFilterList;
-						if (StringUtils.isNullOrEmpty(filterSystemName)) {
-							systemResponseFilter = new ArrayList<>(systemResponse);
-						}
-						Set<String> processedSystemIds = new HashSet<>();
-						ExecutorService pool = executorService;
-						if (pool == null || pool.isShutdown()) {
+						if (!runCollectionPass()) {
 							break mainloop; // destroyed
 						}
-						for (SystemResponse systemResponse : systemResponseFilter) {
-							processedSystemIds.add(String.valueOf(systemResponse.getId()));
-							devicesExecutionPool.add(pool.submit(() -> {
-								try {
-									populateDeviceDetails(systemResponse);
-								} catch (Exception e) {
-									logger.error(String.format("Exception during retrieve '%s' data processing.", systemResponse.getName()), e);
-								}
-							}));
-						}
-						do {
-							try {
-								TimeUnit.MILLISECONDS.sleep(500);
-							} catch (InterruptedException e) {
-								if (!inProgress) {
-									break;
-								}
-							}
-							devicesExecutionPool.removeIf(Future::isDone);
-						} while (!devicesExecutionPool.isEmpty());
-
-						// Remove devices belonging to systems that no longer exist
-						Set<String> staleSystemIds = new HashSet<>(lastSystemsRetrieved.keySet());
-						staleSystemIds.removeAll(processedSystemIds);
-						for (String staleId : staleSystemIds) {
-							Set<String> staleDevices = lastSystemsRetrieved.remove(staleId);
-							if (staleDevices != null) {
-								aggregatedDevicesMap.keySet().removeAll(staleDevices);
-								staleDevices.forEach(deviceStatusMessageMap::remove);
-							}
-						}
-						lastMonitoringCycleDuration = Math.max((System.currentTimeMillis() - currentTimestamp) / 1000, 1L);
+						// one pass: systems, cores, the items of every system and the filters, up to publishing the devices
+						lastMonitoringCycleDuration = Math.max(Math.round((System.currentTimeMillis() - currentTimestamp) / 1000.0), 1L);
+					} else if (logger.isDebugEnabled()) {
+						logger.debug(String.format("Aggregated devices data and system information retrieval is in cool down. %s seconds left",
+								(validDeviceMetaDataRetrievalPeriodTimestamp - currentTimestamp) / 1000));
 					}
 					if (!inProgress) {
 						break mainloop;
 					}
 
-					int aggregatedDevicesCount = aggregatedDevicesMap.size();
-					if (aggregatedDevicesCount == 0) {
+					if (publishedDevices.isEmpty()) {
 						continue mainloop;
 					}
 
@@ -155,20 +116,6 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 						}
 					}
 
-					if (!aggregatedDevicesMap.isEmpty()) {
-						if (logger.isDebugEnabled()) {
-							logger.debug("Applying filter options");
-						}
-
-						if (StringUtils.isNullOrEmpty(filterSystemName) || !systemResponseFilterList.isEmpty()) {
-							applyAggregatedDeviceFiltering();
-						} else {
-							aggregatedDevicesMap.clear();
-						}
-						if (logger.isDebugEnabled()) {
-							logger.debug("Aggregated devices after applying filter: " + aggregatedDevicesMap);
-						}
-					}
 					// We don't want to fetch devices statuses too often, so by default it's currentTime + monitoringRate in ms
 					// otherwise - the variable is reset by the retrieveMultipleStatistics() call, which
 					// launches devices detailed statistics collection
@@ -296,6 +243,13 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 	 * List of aggregated device
 	 */
 	private Map<String, AggregatedDevice> aggregatedDevicesMap = new ConcurrentHashMap<>();
+
+	/**
+	 * The devices of the last complete collection pass, after the filters: what Symphony gets from
+	 * retrieveMultipleStatistics() and what MonitoredDevicesTotal counts. Replaced as a whole at the end of each pass,
+	 * while {@link #aggregatedDevicesMap} is the loader's working copy
+	 */
+	private volatile Map<String, AggregatedDevice> publishedDevices = Collections.emptyMap();
 
 	/**
 	 * List of Systems retrieved during last cycle
@@ -518,6 +472,7 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 		devicesExecutionPool.clear();
 
 		aggregatedDevicesMap.clear();
+		publishedDevices = Collections.emptyMap();
 		systemResponse.clear();
 		systemRetrievalError = null;
 		systemRetrievalLoginFailed = false;
@@ -583,7 +538,7 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 			keepCollectionAlive();
 			nextDevicesCollectionIterationTimestamp = System.currentTimeMillis();
 		}
-		if (aggregatedDevicesMap.isEmpty()) {
+		if (publishedDevices.isEmpty()) {
 			return Collections.emptyList();
 		}
 		List<AggregatedDevice> resultAggregatedDeviceList = cloneAggregatedDeviceList();
@@ -634,7 +589,7 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 	private List<AggregatedDevice> cloneAggregatedDeviceList() {
 		try {
 			List<AggregatedDevice> resultAggregatedDeviceList = new ArrayList<>();
-			for (AggregatedDevice aggregatedDevice : aggregatedDevicesMap.values()) {
+			for (AggregatedDevice aggregatedDevice : publishedDevices.values()) {
 				if (aggregatedDevice == null) {
 					this.logger.warn("Found null AggregatedDevice in aggregatedDeviceList, skipping");
 					continue;
@@ -765,31 +720,72 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 	}
 
 	/**
-	 * Retrieve aggregated devices and system information data -
-	 * and set next device/system collection iteration timestamp
+	 * One collection pass in the loader thread: systems, cores, the items of every system (on the executor, waiting for
+	 * all of them), stale devices removed and the filters applied. Only then the result is published to
+	 * {@link #publishedDevices}, so Symphony never sees a half-collected or not yet filtered device list.
+	 *
+	 * @return false if the adapter was destroyed during the pass
 	 */
-	private void retrieveInfo(long currentTimestamp) {
-		if (validDeviceMetaDataRetrievalPeriodTimestamp > currentTimestamp) {
-			if (logger.isDebugEnabled()) {
-				logger.debug(String.format("Aggregated devices data and system information retrieval is in cool down. %s seconds left",
-						(validDeviceMetaDataRetrievalPeriodTimestamp - currentTimestamp) / 1000));
-				if (!aggregatedDevicesMap.isEmpty()) {
-					logger.debug(String.format("Old fetched devices list: %s", aggregatedDevicesMap));
+	private boolean runCollectionPass() {
+		retrieveSystemInfo();
+		retrieveDevices();
+		filterBySystemName();
+		if (!systemResponse.isEmpty()) {
+			List<SystemResponse> systemResponseFilter = StringUtils.isNullOrEmpty(filterSystemName) ? new ArrayList<>(systemResponse) : new ArrayList<>(systemResponseFilterList);
+			ExecutorService pool = executorService;
+			if (pool == null || pool.isShutdown()) {
+				return false;
+			}
+			Set<String> processedSystemIds = new HashSet<>();
+			List<Future<?>> futures = new ArrayList<>();
+			for (SystemResponse system : systemResponseFilter) {
+				processedSystemIds.add(String.valueOf(system.getId()));
+				futures.add(pool.submit(() -> {
+					try {
+						populateDeviceDetails(system);
+					} catch (Exception e) {
+						logger.error(String.format("Exception during retrieve '%s' data processing.", system.getName()), e);
+					}
+				}));
+			}
+			devicesExecutionPool.addAll(futures);
+			try {
+				for (Future<?> future : futures) {
+					try {
+						future.get();
+					} catch (ExecutionException | CancellationException e) {
+						// logged by the task; the system keeps the devices it had
+					}
 				}
-				if (!systemResponse.isEmpty()) {
-					logger.debug(String.format("Old system information list: %s", systemResponse));
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				return false;
+			} finally {
+				devicesExecutionPool.removeAll(futures);
+			}
+
+			// Remove devices belonging to systems that no longer exist
+			Set<String> staleSystemIds = new HashSet<>(lastSystemsRetrieved.keySet());
+			staleSystemIds.removeAll(processedSystemIds);
+			for (String staleId : staleSystemIds) {
+				Set<String> staleDevices = lastSystemsRetrieved.remove(staleId);
+				if (staleDevices != null) {
+					aggregatedDevicesMap.keySet().removeAll(staleDevices);
+					staleDevices.forEach(deviceStatusMessageMap::remove);
 				}
 			}
-			return;
 		}
-		retrieveSystemInfo();
+
+		if (StringUtils.isNullOrEmpty(filterSystemName) || !systemResponseFilterList.isEmpty()) {
+			applyAggregatedDeviceFiltering();
+		} else {
+			aggregatedDevicesMap.clear();
+		}
+		publishedDevices = Collections.unmodifiableMap(new LinkedHashMap<>(aggregatedDevicesMap));
 		if (logger.isDebugEnabled()) {
-			logger.debug(String.format("New fetched system information list: %s", systemResponse));
+			logger.debug(String.format("Published aggregated devices: %s", publishedDevices));
 		}
-		retrieveDevices();
-		if (logger.isDebugEnabled()) {
-			logger.debug(String.format("New fetched devices list: %s", aggregatedDevicesMap));
-		}
+		return true;
 	}
 
 	/**
@@ -979,7 +975,7 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 					logger.debug("Populating system information data");
 				}
 				Map<String, String> deviceNameAndModelMap = new HashMap<>();
-				aggregatedDevicesMap.forEach((s, device) -> {
+				publishedDevices.forEach((s, device) -> {
 					if (device == null) {
 						this.logger.warn("Found null AggregatedDevice in aggregatedDeviceList, skipping");
 					} else {
@@ -1033,7 +1029,7 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 		if (lastMonitoringCycleDuration != null) {
 			dynamicStatistics.put(QSysReflectConstant.LAST_MONITORING_CYCLE_DURATION_S, String.valueOf(lastMonitoringCycleDuration));
 		}
-		dynamicStatistics.put(QSysReflectConstant.MONITORED_DEVICES_TOTAL, String.valueOf(aggregatedDevicesMap.size()));
+		dynamicStatistics.put(QSysReflectConstant.MONITORED_DEVICES_TOTAL, String.valueOf(publishedDevices.size()));
 	}
 
 	/**
