@@ -100,9 +100,13 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 							systemResponseFilter = new ArrayList<>(systemResponse);
 						}
 						Set<String> processedSystemIds = new HashSet<>();
+						ExecutorService pool = executorService;
+						if (pool == null || pool.isShutdown()) {
+							break mainloop; // destroyed
+						}
 						for (SystemResponse systemResponse : systemResponseFilter) {
 							processedSystemIds.add(String.valueOf(systemResponse.getId()));
-							devicesExecutionPool.add(executorService.submit(() -> {
+							devicesExecutionPool.add(pool.submit(() -> {
 								try {
 									populateDeviceDetails(systemResponse);
 								} catch (Exception e) {
@@ -179,8 +183,9 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 						logger.debug("Finished collecting devices statistics cycle at " + new Date());
 					}
 				}
-			} catch (Exception e) {
-				System.out.println("Error: " + e.getMessage());
+			} catch (Throwable e) {
+				// the loader ends here; keepCollectionAlive() starts a new one on the next monitoring cycle
+				logger.error("Q-SYS Reflect data loader stopped unexpectedly", e);
 			}
 			// Finished collecting
 		}
@@ -197,7 +202,12 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 	 * Executor that runs all the async operations, that {@link #deviceDataLoader} is posting and
 	 * {@link #devicesExecutionPool} is keeping track of
 	 */
-	private static ExecutorService executorService;
+	private volatile ExecutorService executorService;
+
+	/**
+	 * The running {@link #deviceDataLoader} task, to restart the loader when it has ended
+	 */
+	private volatile Future<?> deviceDataLoaderTask;
 
 	/**
 	 * Pool for keeping all the async operations in, to track any operations in progress and cancel them if needed
@@ -477,8 +487,7 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 		apiToken = this.getPassword();
 		this.setBaseUri(QSysReflectConstant.QSYS_BASE_URL);
 		if (checkValidApiToken()) {
-			executorService = Executors.newFixedThreadPool(8);
-			executorService.submit(deviceDataLoader = new QSysDeviceDataLoader());
+			startCollection();
 			validDeviceMetaDataRetrievalPeriodTimestamp = System.currentTimeMillis();
 		}
 		adapterInitializationTimestamp = System.currentTimeMillis();
@@ -503,6 +512,7 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 			executorService.shutdownNow();
 			executorService = null;
 		}
+		deviceDataLoaderTask = null;
 
 		devicesExecutionPool.forEach(future -> future.cancel(true));
 		devicesExecutionPool.clear();
@@ -544,6 +554,9 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 		if (!checkValidApiToken()) {
 			throw new FailedLoginException("API Token cannot be null or empty, please enter valid API token in the password field.");
 		}
+		// When this method throws, Symphony skips retrieveMultipleStatistics() for the cycle. Keep the collector
+		// running from here too, otherwise it pauses and the error that only it can clear stays raised for good.
+		keepCollectionAlive();
 		Map<String, String> statistics = new HashMap<>();
 		Map<String, String> dynamicStatistics = new HashMap<>();
 		ExtendedStatistics extendedStatistics = new ExtendedStatistics();
@@ -567,14 +580,8 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 	@Override
 	public List<AggregatedDevice> retrieveMultipleStatistics() {
 		if (checkValidApiToken()) {
-			if (executorService == null) {
-				// Due to the bug that after changing properties on fly - the adapter is destroyed but adapter is not initialized properly,
-				// so executor service is not running. We need to make sure executorService exists
-				executorService = Executors.newFixedThreadPool(8);
-				executorService.submit(deviceDataLoader = new QSysDeviceDataLoader());
-			}
+			keepCollectionAlive();
 			nextDevicesCollectionIterationTimestamp = System.currentTimeMillis();
-			updateValidRetrieveStatisticsTimestamp();
 		}
 		if (aggregatedDevicesMap.isEmpty()) {
 			return Collections.emptyList();
@@ -590,6 +597,33 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 	@Override
 	public List<AggregatedDevice> retrieveMultipleStatistics(List<String> listDeviceId) {
 		return retrieveMultipleStatistics().stream().filter(aggregatedDevice -> listDeviceId.contains(aggregatedDevice.getDeviceId())).collect(Collectors.toList());
+	}
+
+	/**
+	 * Marks the aggregator as monitored (so the collector doesn't pause) and makes sure the collector is running.
+	 * Called from both getMultipleStatistics() and retrieveMultipleStatistics().
+	 */
+	private synchronized void keepCollectionAlive() {
+		// After changing properties on the fly the adapter can be destroyed without being initialized again, and the
+		// loader ends for good if it throws: in both cases start collection again, keeping the devices already collected
+		if (executorService == null || executorService.isShutdown() || deviceDataLoaderTask == null || deviceDataLoaderTask.isDone()) {
+			startCollection();
+		}
+		updateValidRetrieveStatisticsTimestamp();
+	}
+
+	/**
+	 * Starts this instance's executor (when it has none) and a new data loader on it, stopping the previous loader
+	 */
+	private synchronized void startCollection() {
+		if (deviceDataLoader != null) {
+			deviceDataLoader.stop();
+		}
+		if (executorService == null || executorService.isShutdown()) {
+			executorService = Executors.newFixedThreadPool(8);
+		}
+		deviceDataLoader = new QSysDeviceDataLoader();
+		deviceDataLoaderTask = executorService.submit(deviceDataLoader);
 	}
 
 	/**
