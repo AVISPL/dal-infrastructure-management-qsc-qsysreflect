@@ -82,59 +82,35 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 					updateAggregatorStatus();
 					if (devicePaused) {
 						System.out.println("Device is paused. Waiting for new monitoring cycle to continue.");
-						// the next cycle is measured from its own start, not across the pause
-						lastPassCompletedTimestamp = 0;
 						continue mainloop;
 					}
 					if (logger.isDebugEnabled()) {
 						logger.debug("Fetching Q-Sys core devices and system information list");
 					}
 					long currentTimestamp = System.currentTimeMillis();
-					if (validDeviceMetaDataRetrievalPeriodTimestamp <= currentTimestamp) {
+					// Cool-down between passes: the monitoring rate after the previous pass (retrieveMultipleStatistics()
+					// ends it early), and never more often than deviceMetaDataRetrievalTimeout
+					if (nextDevicesCollectionIterationTimestamp <= currentTimestamp && validDeviceMetaDataRetrievalPeriodTimestamp <= currentTimestamp) {
 						validDeviceMetaDataRetrievalPeriodTimestamp = currentTimestamp + deviceMetaDataRetrievalTimeout;
 						if (!runCollectionPass()) {
 							break mainloop; // destroyed
 						}
-						// one cycle of this loop: from the previous data update to this one (the collection pass plus the waits
-						// before it), i.e. how often each device's data is refreshed. The first cycle is the pass itself.
+						// the time this collection pass took: systems, cores, the items of every system and the filters, up to
+						// publishing the devices. The cool-down before the next pass is not part of it.
 						long passCompleted = System.currentTimeMillis();
-						long cycleStart = lastPassCompletedTimestamp > 0 ? lastPassCompletedTimestamp : currentTimestamp;
-						lastMonitoringCycleDuration = Math.max(Math.round((passCompleted - cycleStart) / 1000.0), 1L);
-						lastPassCompletedTimestamp = passCompleted;
+						lastMonitoringCycleDuration = Math.max(Math.round((passCompleted - currentTimestamp) / 1000.0), 1L);
+						nextDevicesCollectionIterationTimestamp = passCompleted + monitoringRateMs();
+						if (logger.isDebugEnabled()) {
+							logger.debug(String.format("Finished collecting devices statistics at %s, cycle duration: %s sec", new Date(), lastMonitoringCycleDuration));
+						}
 					} else if (logger.isDebugEnabled()) {
 						logger.debug(String.format("Aggregated devices data and system information retrieval is in cool down. %s seconds left",
-								(validDeviceMetaDataRetrievalPeriodTimestamp - currentTimestamp) / 1000));
+								(Math.max(nextDevicesCollectionIterationTimestamp, validDeviceMetaDataRetrievalPeriodTimestamp) - currentTimestamp) / 1000));
 					}
 					if (!inProgress) {
 						break mainloop;
 					}
 
-					if (publishedDevices.isEmpty()) {
-						continue mainloop;
-					}
-
-					nextDevicesCollectionIterationTimestamp = System.currentTimeMillis();
-					while (nextDevicesCollectionIterationTimestamp > System.currentTimeMillis()) {
-						try {
-							TimeUnit.MILLISECONDS.sleep(1000);
-						} catch (InterruptedException e) {
-							System.out.println("Core loop interrupted");
-						}
-					}
-
-					// We don't want to fetch devices statuses too often, so by default it's currentTime + monitoringRate in ms
-					// otherwise - the variable is reset by the retrieveMultipleStatistics() call, which
-					// launches devices detailed statistics collection
-					try {
-						nextDevicesCollectionIterationTimestamp = System.currentTimeMillis() + (getMonitoringRate() * 60000L);
-					} catch (NoSuchMethodError nsme) {
-						nextDevicesCollectionIterationTimestamp = System.currentTimeMillis() + 60000L;
-						logger.warn("Unsupported feature: getMonitoringRate isn't available on current Cloud Connector version.", nsme);
-					}
-
-					if (logger.isDebugEnabled()) {
-						logger.debug("Finished collecting devices statistics cycle at " + new Date());
-					}
 				}
 			} catch (Throwable e) {
 				// the loader ends here; keepCollectionAlive() starts a new one on the next monitoring cycle
@@ -299,15 +275,10 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 	private long adapterInitializationTimestamp;
 
 	/**
-	 * The duration of the last monitoring cycle, in seconds: the time between the two latest data updates of the
-	 * loader (collection pass plus the waits before it), so how often each device's data is refreshed
+	 * The duration of the last monitoring cycle, in seconds: the time the loader's last collection pass took
+	 * (systems, cores, the items of every system and the filters), without the cool-down before the next pass
 	 * */
-	private Long lastMonitoringCycleDuration;
-
-	/**
-	 * When the loader last finished a collection pass and published the devices; 0 before the first pass and after a pause
-	 */
-	private volatile long lastPassCompletedTimestamp;
+	private volatile Long lastMonitoringCycleDuration;
 
 	/**
 	 * Map of device id and status message
@@ -485,7 +456,6 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 
 		aggregatedDevicesMap.clear();
 		publishedDevices = Collections.emptyMap();
-		lastPassCompletedTimestamp = 0;
 		lastMonitoringCycleDuration = null;
 		systemResponse.clear();
 		systemRetrievalError = null;
@@ -566,6 +536,19 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 	@Override
 	public List<AggregatedDevice> retrieveMultipleStatistics(List<String> listDeviceId) {
 		return retrieveMultipleStatistics().stream().filter(aggregatedDevice -> listDeviceId.contains(aggregatedDevice.getDeviceId())).collect(Collectors.toList());
+	}
+
+	/**
+	 * @return the Symphony monitoring rate in ms, the cool-down between two collection passes; 1 minute when the
+	 * Cloud Connector doesn't support getMonitoringRate()
+	 */
+	private long monitoringRateMs() {
+		try {
+			return getMonitoringRate() * 60000L;
+		} catch (NoSuchMethodError nsme) {
+			logger.warn("Unsupported feature: getMonitoringRate isn't available on current Cloud Connector version.", nsme);
+			return 60000L;
+		}
 	}
 
 	/**
