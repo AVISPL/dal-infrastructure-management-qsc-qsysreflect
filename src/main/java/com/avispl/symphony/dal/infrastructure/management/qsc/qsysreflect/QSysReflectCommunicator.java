@@ -417,7 +417,6 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 	 */
 	@Override
 	protected void internalInit() throws Exception {
-		this.setTrustAllCertificates(true);
 		if (logger.isDebugEnabled()) {
 			logger.debug("Internal init is called.");
 		}
@@ -1194,7 +1193,9 @@ public class QSysReflectCommunicator extends RestCommunicator implements Aggrega
 	 */
 	private <T> T fetchData(String url, Class<T> clazz) throws FailedLoginException {
 		try {
-			return this.doGet(url.replace("//", "/"), clazz);
+			// dal-commons joins the base URI and the request path with "/", so the path must not start with one
+			String path = url.replace("//", "/");
+			return this.doGet(path.startsWith("/") ? path.substring(1) : path, clazz);
 		} catch (FailedLoginException e) {
 			throw e;
 		} catch (Exception e) {
