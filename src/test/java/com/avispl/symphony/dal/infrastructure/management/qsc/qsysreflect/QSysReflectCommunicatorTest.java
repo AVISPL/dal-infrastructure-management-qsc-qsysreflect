@@ -108,6 +108,39 @@ class QSysReflectCommunicatorTest {
 	}
 
 	/**
+	 * Test request URLs built from the base URI and the endpoint paths (dal-commons joins them with "/")
+	 * Expect /systems, /cores and /systems/{id}/items are requested without "//" after the base URI
+	 */
+	@Tag("Mock")
+	@Test
+	void testRequestUrlsHaveNoDoubleSlash() throws Exception {
+		List<String> requestUrls = Collections.synchronizedList(new ArrayList<>());
+		QSysReflectCommunicator communicator = new QSysReflectCommunicator() {
+			@Override
+			protected <Response> Response doGet(String uri, Class<Response> responseClass) throws Exception {
+				requestUrls.add(getBaseUri() + "/" + uri);
+				return super.doGet(uri, responseClass);
+			}
+		};
+		communicator.setProtocol(PROTOCOL);
+		communicator.setHost(HOST_NAME);
+		communicator.setPort(wireMockServer.port());
+		communicator.setPassword("token");
+		communicator.init();
+		try {
+			communicator.retrieveMultipleStatistics();
+			long deadline = System.currentTimeMillis() + 15000;
+			while (System.currentTimeMillis() < deadline && requestUrls.stream().noneMatch(url -> url.endsWith("/items"))) {
+				Thread.sleep(200);
+			}
+			assertTrue(requestUrls.contains("/api/public/v0/systems"), "Request URLs: " + requestUrls);
+			assertTrue(requestUrls.stream().noneMatch(url -> url.contains("//")), "Request URLs: " + requestUrls);
+		} finally {
+			communicator.destroy();
+		}
+	}
+
+	/**
 	 * Test retrieveMultipleStatistics
 	 * Expect retrieveMultipleStatistics successfully with five aggregator device
 	 */
